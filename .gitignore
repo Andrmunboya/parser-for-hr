@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+*.py[cod]
+build/
+dist/
+*.exe
+Отчёты/
+.env
+.env.*
+google-client.json
+*.xlsx
+!examples/report-demo.xlsx
