@@ -5,6 +5,8 @@ build/
 dist/
 *.exe
 Отчёты/
+cache/
+*.sqlite*
 .env
 .env.*
 google-client.json

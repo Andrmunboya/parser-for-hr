@@ -22,7 +22,10 @@ if __name__ == "__main__" and not getattr(sys, "frozen", False):
         sys.exit(subprocess.call([str(project_python), str(Path(__file__).resolve()), *sys.argv[1:]]))
 
 import requests
-from openpyxl import Workbook
+import taxonomy as taxo
+import cards
+import grading
+from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Font, PatternFill
 from openpyxl.utils import get_column_letter
 from requests.adapters import HTTPAdapter
@@ -32,6 +35,7 @@ from urllib3.util.retry import Retry
 BASE = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
 ROLES = {str(row["id"]): row["name"] for row in json.loads(
     Path(__file__).with_name("roles.json").read_text(encoding="utf-8-sig"))}
+IT_ONLY = {str(r["id"]) for r in json.loads(Path(__file__).with_name("roles.json").read_text(encoding="utf-8-sig")) if r.get("it_only")}
 TECH = {"development", "administration", "analytics", "testing", "qa", "ai",
         "design", "security", "support", "data_science", "information_security"}
 MODES = {"MONTH": "месяц", "HOUR": "час", "SHIFT": "смена", "DAY": "день",
@@ -65,7 +69,9 @@ def titles(items):
 
 def hh_pages(session, limit):
     if limit is not None:
-        yield from hh_search(session, list(ROLES), limit)
+        yield from hh_search(session, [i for i in ROLES if i not in IT_ONLY], limit)
+        yield from hh_search(session, sorted(IT_ONLY), limit)
+        yield from hh_search(session, [i for i in ROLES if i not in IT_ONLY], limit, True)
         return
     for role, title in ROLES.items():
         print(f"hh.ru — {title}", flush=True)
@@ -73,11 +79,17 @@ def hh_pages(session, limit):
         time.sleep(0.75)
 
 
-def hh_search(session, role_ids, limit):
+    yield from hh_search(session, [i for i in ROLES if i not in IT_ONLY], None, True)
+
+
+def hh_search(session, role_ids, limit, cross=False):
     token = os.getenv("HH_TOKEN")
     for page in (count() if limit is None else range(limit)):
         params = {"professional_role": role_ids, "only_with_salary": "true",
                   "order_by": "publication_time", "page": page}
+        office = cross or set(role_ids) <= IT_ONLY
+        if office:
+            params["industry"] = "7"
         rows = []
         if token:
             res = session.get("https://api.hh.ru/vacancies", params={**params, "per_page": 50},
@@ -99,6 +111,8 @@ def hh_search(session, role_ids, limit):
             if not match:
                 raise ValueError("Публичная выдача недоступна. Можно указать токен API в HH_TOKEN.")
             data = json.loads(html.unescape(match[1]))["vacancySearchResult"]
+            if office and (data.get("criteria") or {}).get("industry") != ["7"]:
+                raise ValueError("hh.ru не подтвердил отрасль IT, офисная выдача пропущена")
             more = not ((data.get("paging") or {}).get("next") or {"disabled": True})["disabled"]
             for v in data["vacancies"]:
                 roles = [ROLES[str(i)] for group in v.get("professionalRoleIds", [])
@@ -107,7 +121,9 @@ def hh_search(session, role_ids, limit):
                 rows.append(hh_row(v["vacancyId"], v.get("name", ""), (v.get("company") or {}).get("name", ""),
                                    (v.get("area") or {}).get("name", ""), ", ".join(roles), pay, pay.get("currencyCode"),
                                    pay.get("mode"), (v.get("publicationTime") or {}).get("$", "")))
-        yield rows, more
+        # A separate industry-filtered search also covers office titles under technical roles.
+        yield [r + ["", office] for r in rows
+               if (specialty(r[1], r[2]) in taxo.RESTRICTED) == cross or (office and not cross)], more
         if not more:
             break
         time.sleep(0.75)
@@ -122,6 +138,7 @@ def hh_row(vid, name, employer, area, role, pay, currency, mode, date):
 
 
 def habr_pages(session, limit):
+    profiles = {}
     for page in (count(1) if limit is None else range(1, limit + 1)):
         res = session.get("https://career.habr.com/api/frontend/vacancies",
                           params={"with_salary": "true", "page": page}, timeout=30)
@@ -134,14 +151,28 @@ def habr_pages(session, limit):
                 path = d["href"].strip("/").split("/")
                 if len(path) >= 4 and (path[2] in TECH or path[-1] in {"cto", "cio", "teamlead"}):
                     divisions.append(d)
+            raw = titles(v.get("divisions"))
+            label = specialty(raw, v["title"])
+            confirmed = False
+            if label in taxo.RESTRICTED:
+                company = v["company"]
+                key = company.get("href") or company["title"]
+                if key not in profiles:
+                    profiles[key] = taxo.it_company(session, company)
+                confirmed = profiles[key]
+                if not confirmed:
+                    continue
+            elif not divisions and label not in taxo.EXECUTIVES.values() and not re.search(taxo.HR_TECH,v["title"],re.I):
+                continue
             pay = v.get("salary") or {}
             area = titles(v.get("locations"))
             if v.get("remoteWork"):
                 area = (area + ", " if area else "") + "можно удалённо"
-            rows.append(["Хабр Карьера", titles(divisions), v["title"], v["company"]["title"],
+            rows.append(["Хабр Карьера", raw or label, v["title"], v["company"]["title"],
                          area, pay.get("from"), pay.get("to"), pay.get("currency"),
                          "месяц", "не указано", v["publishedDate"]["date"][:10],
-                         grade(v["title"], v.get("qualification")), f"https://career.habr.com/vacancies/{v['id']}"])
+                         grade(v["title"], v.get("qualification")), f"https://career.habr.com/vacancies/{v['id']}",
+                         "Площадка" if v.get("qualification") else "", confirmed])
         more = page < data["meta"]["totalPages"]
         yield rows, more
         if not more:
@@ -164,7 +195,8 @@ def add_sheet(book, name, header, rows, widths):
     ws.freeze_panes = "A2"
     ws.auto_filter.ref = ws.dimensions
     for idx, width in enumerate(widths, 1):
-        ws.column_dimensions[get_column_letter(idx)].width = width
+        ws.column_dimensions[get_column_letter(idx)].width = max(width, len(header[idx-1]) + 6)
+    ws.row_dimensions[1].height = 25
     return ws
 
 
@@ -326,7 +358,11 @@ def calculator_rows(levels=LEVELS):
     return result
 
 
-def specialty(role, title):
+def specialty(role, title, body=""):
+    return taxo.resolve(role or "", title, body, fallback)
+
+
+def fallback(role, title):
     text = (title or "").casefold().replace("ё", "е")
     if re.search(r"(?<!\d)1\s*[сc]", text):
         for keyword, name in [("аналит|analyst", "Аналитик"), ("архитект", "Архитектор"),
@@ -360,20 +396,99 @@ def specialty(role, title):
             "Фулстек разработчик": "Фулстек-разработчик"}.get(role, role)
 
 
-def save_report(path, rows, status):
+def rebuild(path, output, limit):
+    wb = load_workbook(path, read_only=True, data_only=True)
+    header, *data = wb["Вакансии"].values
+    rows = []
+    for r in data:
+        row = list(r[:13])
+        origin = "Архив" if row[0] != "hh.ru" else "Заголовок"
+        if "Категория площадки" in header:
+            row[1] = r[header.index("Категория площадки")] or row[1]
+        if "Источник грейда" in header:
+            origin = r[header.index("Источник грейда")]
+            if origin == "Модель":
+                row[11] = grading.UNKNOWN
+        rows.append(row + [origin])
+    calc = [list(r[:8]) for r in list(wb["Калькулятор Хабра"].values)[1:] if r[7]]
+    if wb["Калькулятор Хабра"].max_column >= 10:
+        calc = [[r[9] or r[0], *r[1:8]] for r in list(wb["Калькулятор Хабра"].values)[1:] if r[7]]
+    rates = list(wb["Конвертер"].values)[1:]
+    status = list(wb["Сбор"].values)[1:]
+    wb.close()
+    if output.resolve() == path.resolve():
+        raise ValueError("Укажите другой путь для пересборки")
+    save_report(output, rows, status, (calc,rates), limit)
+
+
+def enrich(rows, archive, limit):
+    cache = cards.collect(rows, BASE/"cache/cards.sqlite",limit)
+    result = []
+    publications = defaultdict(list)
+    for original in rows:
+        row = list(original[:13])
+        body, exp, state = cache.get(row[12], ("","","Не загружена"))
+        label = specialty(row[1],row[2],body)
+        if not archive and label in taxo.RESTRICTED and not original[14]:
+            continue
+        origin = original[13] or "Заголовок"
+        if row[11] == grading.UNKNOWN:
+            marker = re.search(r"(?im)^\s*(?:грейд|уровень позиции|уровень специалиста|seniority)\s*[:—-]\s*([^\n.;]{1,60})", body)
+            if marker:
+                row[11] = grade(marker[1])
+                origin = "Описание"
+            if row[11] == grading.UNKNOWN:
+                origin = "Нет данных"
+        raw,row[1] = row[1],label
+        result.append(row + [raw, taxo.IDS[label], origin, state, exp])
+        if row[2] and row[3] and label not in taxo.RESTRICTED:
+            identity = tuple(" ".join(value.casefold().split()) for value in (row[2], row[3]))
+            # Prefer a specialization supported by duties, then a specific category.
+            specific = label != "Другая специализация" and not label.endswith(" / Другое")
+            from_body = bool(body) and label != specialty(raw, row[2])
+            publications[identity].append((from_body, specific, result[-1]))
+    for matches in publications.values():
+        if len({item[2][0] for item in matches}) < 2:
+            continue
+        preferred = max(matches, key=lambda item: item[:2])[2]
+        for _, _, publication in matches:
+            publication[1], publication[14] = preferred[1], preferred[14]
+    print("Описания:", sum(r[16] == "OK" for r in result), "/", len(result), flush=True)
+    return result
+
+
+def save_report(path, rows, status, archive=None, limit=None):
+    rows = enrich(rows,archive,limit)
+    if not archive:
+        for item in status:
+            item[2] = sum(r[0] == item[0] for r in rows)
+    catalog = []
+    names = set()
+    for r in archive[0] if archive else calculator_rows():
+        name = taxo.canonical(r[0])
+        names.add(name)
+        catalog.append([name,*r[1:],taxo.IDS[name],r[0]])
+    missing = "Нет сопоставимых данных"
+    for name in sorted({r[1] for r in rows} - names):
+        catalog.append([name,None,None,None,None,None,missing,None,taxo.IDS[name],None])
     book = Workbook()
     book.remove(book.active)
     calc = add_sheet(book, "Калькулятор Хабра", ["Специализация", "Грейд", "Анкет", "Итого, ₽",
-                     "Зарплата, ₽", "Премия, ₽", "Статус", "Источник"], calculator_rows(),
-                     [28, 16, 12, 18, 18, 18, 38, 64])
+                     "Зарплата, ₽", "Премия, ₽", "Статус", "Источник", "ID специализации", "Категория калькулятора"], catalog,
+                     [48, 16, 12, 18, 18, 18, 38, 64, 20, 45])
     for cell in calc["H"][1:]:
+        if not cell.value:
+            continue
         cell.hyperlink = cell.value
         cell.style = "Hyperlink"
     source = "https://www.cbr.ru/scripts/XML_daily.asp"
     rates = {"RUB": Decimal(1)}
     date = datetime.now().strftime("%d.%m.%Y")
     currencies = {r[7] for r in rows}
-    if currencies - {"RUB"}:
+    if archive:
+        for code,rate,date,*_ in archive[1]:
+            rates[code] = Decimal(str(rate))
+    elif currencies - {"RUB"}:
         response = requests.get(source, params={"date_req": datetime.now().strftime("%d/%m/%Y")}, timeout=30)
         response.raise_for_status()
         root = ET.fromstring(response.content)
@@ -384,7 +499,7 @@ def save_report(path, rows, status):
             rates["BYR"] = rates["BYN"]  # hh.ru uses BYR for current Belarusian salaries
     converted = []
     for original in rows:
-        row = list(original)
+        row = list(original[:13])
         currency = row[7]
         if currency not in rates:
             raise ValueError(f"Для валюты {currency} отсутствует курс ЦБ на {date}")
@@ -392,9 +507,10 @@ def save_report(path, rows, status):
             if row[i] is not None:
                 row[i] = float((Decimal(str(row[i])) * rates[currency]).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
         row[7] = "RUB"
-        row[1] = specialty(row[1], row[2])
         converted.append(row)
-    vacancies = add_sheet(book, "Вакансии", HEADERS + ["Специальность для аналитики"], [list(r) + [c[1]] for r, c in zip(rows, converted)], [18, 40, 58, 36, 35, 15, 15, 12, 15, 16, 20, 20, 55, 42])
+    vacancies = add_sheet(book, "Вакансии", HEADERS + ["Категория площадки", "ID специализации",
+                          "Источник грейда", "Карточка", "Опыт"], rows,
+                          [18, 45, 58, 36, 35, 15, 15, 12, 15, 16, 20, 20, 55, 42, 20, 23, 28, 25])
     groups = defaultdict(list)
     for idx, row in enumerate(converted, 2):
         link = vacancies.cell(idx, 13)
@@ -406,10 +522,10 @@ def save_report(path, rows, status):
         low = [r[5] for r in group if r[5] is not None]
         high = [r[6] for r in group if r[6] is not None]
         summary.append([*key, len(group), len(low), median(low) if low else None,
-                        len(high), median(high) if high else None])
+                        len(high), median(high) if high else None, taxo.IDS[key[1]]])
     add_sheet(book, "Сводка", ["Источник", "Специализация", "Грейд", "Валюта", "За период", "Налоги",
-              "Вакансий", "С нижней границей", "Медиана от", "С верхней границей", "Медиана до"],
-              summary, [18, 42, 20, 13, 16, 16, 14, 25, 18, 25, 18])
+              "Вакансий", "С нижней границей", "Медиана от", "С верхней границей", "Медиана до", "ID специализации"],
+              summary, [18, 42, 20, 13, 16, 16, 14, 25, 18, 25, 18, 20])
     samples = defaultdict(list)
     for row in converted:
         samples[row[1]].append(row)
@@ -421,11 +537,11 @@ def save_report(path, rows, status):
         for tax in taxes:
             amounts = [(r[5] + r[6]) / 2 for r in monthly if r[9] == tax and None not in r[5:7]]
             line.extend([len(amounts), round(sum(amounts) / len(amounts), 2) if amounts else None])
-        analytics.append(line)
-    stats = add_sheet(book, "Аналитика", ["Специальность", "Всего вакансий", "С оплатой за месяц",
+        analytics.append(line + [taxo.IDS[name], "Есть категория" if name in names else missing])
+    stats = add_sheet(book, "Аналитика", ["Специализация", "Всего вакансий", "С оплатой за месяц",
                       "Вилок на руки", "Средняя на руки, ₽/мес.", "Вилок до налогов", "Средняя до налогов, ₽/мес.",
-                      "Вилок без отметки", "Средняя без отметки, ₽/мес."],
-                      analytics, [52, 18, 23, 18, 28, 22, 32, 23, 34])
+                      "Вилок без отметки", "Средняя без отметки, ₽/мес.", "ID специализации", "Калькулятор Хабра"],
+                      analytics, [52, 18, 23, 18, 28, 22, 32, 23, 34, 20, 32])
     for column in ("E", "G", "I"):
         for cell in stats[column][1:]:
             cell.number_format = '#,##0.00'
@@ -437,6 +553,12 @@ def save_report(path, rows, status):
     for i in range(2, converter.max_row + 1):
         converter.cell(i, 5, f'=IF(D{i}="","",ROUND(D{i}*B{i},2))')
         converter.cell(i, 5).number_format = '#,##0.00 "₽"'
+    book.move_sheet(vacancies, offset=-1)
+    book.move_sheet(book["Сводка"], offset=-1)
+    book.move_sheet(stats, offset=-1)
+    book.move_sheet(converter, offset=-1)
+    book.active = stats
+    stats.sheet_properties.tabColor = "184D59"
     path.parent.mkdir(parents=True, exist_ok=True)
     with NamedTemporaryFile(dir=path.parent, suffix=".xlsx", delete=False) as temp:
         staging = Path(temp.name)
@@ -473,11 +595,20 @@ def publish(path, config):
 
 def main():
     parser = argparse.ArgumentParser(description="Зарплаты из IT-вакансий hh.ru и Хабр Карьеры")
-    parser.add_argument("--pages", type=int, help="максимум страниц на источник")
+    parser.add_argument("--pages", type=int, help="максимум страниц на поисковый запрос")
     parser.add_argument("--target", type=int, help="цель по числу уникальных вакансий")
     parser.add_argument("--output-dir", type=Path, default=BASE / "Отчёты")
     parser.add_argument("--no-pause", action="store_true")
+    parser.add_argument("--rebuild", type=Path)
+    parser.add_argument("--card-limit", type=int, help="Сколько новых карточек загрузить, 0 — только кэш")
     args = parser.parse_args()
+    if args.card_limit is not None and args.card_limit < 0:
+        parser.error("Лимит карточек не может быть отрицательным")
+    if args.rebuild:
+        out = args.output_dir / (args.rebuild.stem + "_пересчёт.xlsx")
+        rebuild(args.rebuild,out,args.card_limit)
+        print("Excel —",out)
+        return 0
     if args.pages is not None and args.pages < 1:
         parser.error("--pages должен быть больше нуля")
     if args.target is not None and args.target < 1:
@@ -500,10 +631,12 @@ def main():
                 for batch, more in fetch(session, args.pages):
                     pages += 1
                     for row in batch:
-                        if not row[1] or row[-1] in seen or all(v is None for v in row[5:7]):
+                        if specialty(row[1],row[2]) in taxo.RESTRICTED and not row[14]:
+                            continue
+                        if not row[1] or row[12] in seen or all(v is None for v in row[5:7]):
                             continue
                         row[7] = (row[7] or "не указана").upper().replace("RUR", "RUB")
-                        seen.add(row[-1])
+                        seen.add(row[12])
                         rows.append(row)
                         if limit and len(rows) >= limit:
                             break
@@ -511,7 +644,7 @@ def main():
                     if limit and len(rows) >= limit:
                         result = "Достигнута цель выборки" if limit == args.target else "Половина выборки отведена для hh.ru"
                         break
-                    if more and pages == args.pages:
+                    if more and args.pages and pages >= args.pages:
                         result = "Достигнут выбранный лимит страниц"
             except (requests.RequestException, ValueError, KeyError, TypeError) as err:
                 result = f"Ошибка сбора: {err}"
@@ -519,10 +652,10 @@ def main():
                 print(result, flush=True)
             status.append([name, pages, len(rows)-start, result, datetime.now().astimezone().isoformat(timespec="seconds")])
     path = args.output_dir.resolve() / f"IT-зарплаты_{datetime.now():%Y-%m-%d_%H-%M-%S_%f}.xlsx"
-    save_report(path, rows, status)
+    save_report(path, rows, status, limit=args.card_limit)
     if args.target and len(rows) < args.target:
         print(f"Собрано меньше цели {args.target}. Причины по источникам — на листе «Сбор».")
-    print(f"Excel — {path}\nВсего вакансий с зарплатой: {len(rows)}", flush=True)
+    print(f"Excel — {path}\nВсего вакансий с зарплатой: {sum(item[2] for item in status)}", flush=True)
     config = BASE / "google-client.json"
     if config.exists():
         print("Google Таблицы — авторизация в браузере", flush=True)
@@ -533,6 +666,9 @@ def main():
 
 
 if __name__ == "__main__":
+    for stream in (sys.stdout, sys.stderr):
+        if stream and not stream.isatty():
+            stream.reconfigure(encoding="utf-8")
     try:
         code = main()
     except Exception as exc:

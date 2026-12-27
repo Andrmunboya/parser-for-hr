@@ -5,7 +5,7 @@ a = Analysis(
     ['parser.py'],
     pathex=[],
     binaries=[],
-    datas=[('roles.json', '.')],
+    datas=[('roles.json', '.'), ('specialties.json', '.')],
     hiddenimports=[],
     hookspath=[],
     hooksconfig={},
