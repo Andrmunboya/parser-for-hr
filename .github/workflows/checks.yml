@@ -15,5 +15,5 @@ jobs:
           python-version: "3.11"
           cache: pip
       - run: python -m pip install -r requirements.txt
-      - run: python -m unittest -v test_parser
-      - run: python examples/generate_demo.py
+      - run: python -X utf8 -m unittest -v test_parser
+      - run: python -X utf8 examples/generate_demo.py

@@ -31,8 +31,8 @@
 ```powershell
 py -3.11 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
-.\.venv\Scripts\python.exe examples\generate_demo.py
-.\.venv\Scripts\python.exe -m unittest -v test_parser
+.\.venv\Scripts\python.exe -X utf8 examples\generate_demo.py
+.\.venv\Scripts\python.exe -X utf8 -m unittest -v test_parser
 ```
 
 Скрипт создаёт `Отчёты/Демо Parser for HR.xlsx` тем же генератором, который используется в рабочем сборе.
